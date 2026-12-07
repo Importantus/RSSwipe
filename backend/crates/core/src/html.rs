@@ -2,6 +2,7 @@
 use crate::{Error, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use scraper::{Html, Selector};
+use std::borrow::Cow;
 use url::Url;
 
 /// What the feed parser/creator needs from an HTML page. Extracted in one go because `scraper::Html` is not `Send`.
@@ -166,9 +167,22 @@ fn sanitizer() -> ammonia::Builder<'static> {
     b
 }
 
+/// Site specific fixes applied to the page before Readability sees it.
+fn preprocess<'a>(html: &'a str, page_url: &str) -> Cow<'a, str> {
+    let url = Url::parse(page_url).ok();
+    match url.as_ref().and_then(Url::host_str) {
+        // Readability penalizes class names containing "media" and so drops every image within the text
+        Some("tagesschau.de" | "www.tagesschau.de") => html
+            .replace("absatzbild__media", "absatzbild__image")
+            .into(),
+        _ => html.into(),
+    }
+}
+
 /// Runs Readability on the page and sanitizes the resulting HTML. CPU bound: call from `spawn_blocking`.
 pub fn extract_readable(html: &str, page_url: &str) -> Result<Extracted> {
-    let mut r = dom_smoothie::Readability::new(html.to_string(), Some(page_url), None)
+    let html = preprocess(html, page_url).into_owned();
+    let mut r = dom_smoothie::Readability::new(html, Some(page_url), None)
         .map_err(|e| Error::internal(e.to_string()))?;
     let a = r.parse().map_err(|_| Error::internal("Parsing failed"))?;
     Ok(Extracted {
@@ -214,5 +228,27 @@ mod tests {
         assert_eq!(m.favicon.as_deref(), Some("http://h/f.ico"));
         assert_eq!(m.image.as_deref(), Some("http://cdn/x.png"));
         assert_eq!(m.feed_link.as_deref(), Some("http://h/dir/rss.xml"));
+    }
+
+    #[test]
+    fn tagesschau_keeps_images_within_the_text() {
+        let text =
+            "<p>Ein langer Absatz mit genug Text, damit Readability ihn als Inhalt erkennt, \
+                    mit Kommas, Punkten und allem, was dazu gehört.</p>"
+                .repeat(5);
+        let html = format!(
+            r#"<html><body><article><div>{text}
+            <div class="absatzbild"><div class="absatzbild__media"><div class="ts-picture__wrapper">
+            <picture><img class="ts-image" src="https://images.tagesschau.de/bild.jpg" alt="Bild"></picture>
+            </div></div><div class="absatzbild__info"><p>Bildunterschrift</p></div></div>
+            {text}</div></article></body></html>"#
+        );
+        let content = |url| extract_readable(&html, url).unwrap().content;
+
+        let tagesschau = content("https://www.tagesschau.de/inland/a-100.html");
+        assert!(tagesschau.contains("https://images.tagesschau.de/bild.jpg"));
+        // other sites are left alone; this also shows that the page needs the rule
+        let other = content("https://example.com/a.html");
+        assert!(!other.contains("https://images.tagesschau.de/bild.jpg"));
     }
 }
